@@ -23,3 +23,9 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 *.egg-info/
+
+# Local notes and reading material (never published)
+.commit_drafts/
+researchd.plan.toml
+CODE_GAPS_2026-11-20.md
+*.pdf
