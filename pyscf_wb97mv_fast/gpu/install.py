@@ -43,8 +43,9 @@ class GpuContext:
 
     def __init__(self, evaluator, functional_factory, kernel, xp, device_state,
                  blksize=8192, origin=None, dtype='float32',
-                 gemm_dtype='float32', tile_tol=0.0):
+                 gemm_dtype='float32', tile_tol=0.0, ao_cache=None):
         self.evaluator = evaluator
+        self.ao_cache = ao_cache         # AoCache or None (spec section 7: streamed)
         self.functional = functional_factory
         self.kernel = kernel
         self.xp = xp
@@ -58,8 +59,59 @@ class GpuContext:
     def with_blksize(self, blksize):
         clone = GpuContext(self.evaluator, self.functional, self.kernel,
                            self.xp, self.device, blksize, self.origin,
-                           self.dtype, self.gemm_dtype, self.tile_tol)
+                           self.dtype, self.gemm_dtype, self.tile_tol,
+                           self.ao_cache)
         return clone
+
+    def ao(self, grids, coords64, i0, i1, shells):
+        """AO values (deriv=1) of block [i0, i1) of `grids`; coords64 =
+        grids.coords - origin (host FP64).  Served from ao_cache when enabled."""
+        if self.ao_cache is not None:
+            return self.ao_cache.get(self, grids, coords64, i0, i1, shells)
+        coords = self.xp.asarray(coords64[i0:i1], dtype=self.xp.float64)
+        return self.evaluator.eval(coords, shells, deriv=1)
+
+
+class AoCache:
+    """Opt-in device cache of per-block AO values (deriv=1), added 2026-11-11 for
+    many small molecules (AQMR Hessian probes): at nao ~160 the per-cycle AO
+    re-evaluation is launch-overhead bound (fulda 5090 profile: 4.6 of ~8 s per
+    gradient).  Deviates from spec section 7 (AO streamed, never stored), so it
+    is off by default.
+
+    Key: the grids object's coords array (a reference is held and compared
+    with `is`, so a rebuilt grid -- new array -- never hits; one GpuContext
+    belongs to one mol, so the geometry is fixed) and the block (i0, i1,
+    shells).  The flows only read the returned array.  Once max_bytes is
+    reached further blocks are evaluated as before and not stored."""
+
+    def __init__(self, max_bytes):
+        self.max_bytes = int(max_bytes)
+        self.nbytes = 0
+        self.hits = 0
+        self.misses = 0
+        self._slots = {}          # id(grids) -> [coords array, {block key: ao}]
+
+    def get(self, ctx, grids, coords64, i0, i1, shells):
+        ref = grids.coords
+        slot = self._slots.get(id(grids))
+        if slot is None or slot[0] is not ref:
+            if slot is not None:
+                self.nbytes -= sum(int(a.nbytes) for a in slot[1].values())
+            slot = [ref, {}]
+            self._slots[id(grids)] = slot
+        key = (int(i0), int(i1), tuple(int(s) for s in shells))
+        ao = slot[1].get(key)
+        if ao is not None:
+            self.hits += 1
+            return ao
+        self.misses += 1
+        coords = ctx.xp.asarray(coords64[i0:i1], dtype=ctx.xp.float64)
+        ao = ctx.evaluator.eval(coords, shells, deriv=1)
+        if self.nbytes + int(ao.nbytes) <= self.max_bytes:
+            slot[1][key] = ao
+            self.nbytes += int(ao.nbytes)
+        return ao
 
 
 def _default_functional_factory(xc_code, ni):
@@ -72,7 +124,8 @@ def _default_functional_factory(xc_code, ni):
 
 def build_context(mol, backend='cupy', blksize=8192, vv10_tile_tol=0.0,
                   functional_factory=None, mem_fraction=device.DEFAULT_MEM_FRACTION,
-                  verify_ao=True, gemm_dtype='float32', dtype='float32'):
+                  verify_ao=True, gemm_dtype='float32', dtype='float32',
+                  cache_ao=False, ao_cache_fraction=0.25):
     xp = backends.get_xp(backend)
     state = device.DeviceState(backend, mem_fraction)
     origin = mol.atom_coords().mean(axis=0)
@@ -85,7 +138,9 @@ def build_context(mol, backend='cupy', blksize=8192, vv10_tile_tol=0.0,
         functional_factory = _default_functional_factory
     return GpuContext(evaluator, functional_factory, kernel, xp, state,
                       blksize=blksize, origin=origin, dtype=dtype,
-                      gemm_dtype=gemm_dtype, tile_tol=vv10_tile_tol)
+                      gemm_dtype=gemm_dtype, tile_tol=vv10_tile_tol,
+                      ao_cache=(AoCache(state.mem_budget * ao_cache_fraction)
+                                if cache_ao else None))
 
 
 def _warn_fallback(where, exc):
@@ -210,7 +265,8 @@ def install_gpu(mf, backend=None, blksize=8192, vv10_tile_tol=0.0,
                 functional_factory=None, verify_ao=True,
                 gemm_dtype='float32', dtype='float32',
                 mem_fraction=device.DEFAULT_MEM_FRACTION, overlap=True,
-                semilocal=True, k=False, k_tile_tol=1e-11, openblas_threads=1):
+                semilocal=True, k=False, k_tile_tol=1e-11, openblas_threads=1,
+                cache_ao=False):
     """Hook ni.nr_rks / ni.nr_nlc_vxc on mf._numint; returns a HookSet.
 
     backend=None means: use 'cupy' when importable and a CUDA device exists,
@@ -252,8 +308,9 @@ def install_gpu(mf, backend=None, blksize=8192, vv10_tile_tol=0.0,
                         vv10_tile_tol=vv10_tile_tol,
                         functional_factory=functional_factory,
                         mem_fraction=mem_fraction, verify_ao=verify_ao,
-                        gemm_dtype=gemm_dtype, dtype=dtype)
+                        gemm_dtype=gemm_dtype, dtype=dtype, cache_ao=cache_ao)
     hooks = HookSet()
+    hooks.ao_cache = ctx.ao_cache     # None unless cache_ao=True (hits/misses/nbytes)
     if openblas_threads is not None:
         restore_blas = blas_threads.limit_openblas_threads(openblas_threads)
         if restore_blas is not None:

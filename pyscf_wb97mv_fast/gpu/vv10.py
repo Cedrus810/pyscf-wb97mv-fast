@@ -287,8 +287,7 @@ def gpu_nr_nlc_vxc(ctx, ni, mol, grids, xc_code, dm,
     rho4 = xp.zeros((4, ngrids), dtype=xp.float64)
     for i0, i1, shells in blocks:
         idx = device.ao_indices(ao_loc, shells)
-        coords = xp.asarray(coords64[i0:i1], dtype=xp.float64)   # FP64: see AoEvaluator.eval
-        ao = ctx.evaluator.eval(coords, shells, deriv=1)
+        ao = ctx.ao(grids, coords64, i0, i1, shells)   # FP64 coords: see AoEvaluator.eval
         gd = ctx.gemm_dtype
         ao_g = ao if ao.dtype == gd else ao.astype(gd)
         dm_g = xp.asarray(device.gather_dm(dm, idx), dtype=gd)
@@ -327,8 +326,7 @@ def gpu_nr_nlc_vxc(ctx, ni, mol, grids, xc_code, dm,
     vmat = xp.zeros((nao, nao), dtype=xp.float64)
     for i0, i1, shells in blocks:
         idx = device.ao_indices(ao_loc, shells)
-        coords = xp.asarray(coords64[i0:i1], dtype=xp.float64)   # FP64: see AoEvaluator.eval
-        ao = ctx.evaluator.eval(coords, shells, deriv=1)
+        ao = ctx.ao(grids, coords64, i0, i1, shells)   # FP64 coords: see AoEvaluator.eval
         gd = ctx.gemm_dtype
         ao_g = ao if ao.dtype == gd else ao.astype(gd)
         w = weights_d[i0:i1]

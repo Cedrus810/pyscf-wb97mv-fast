@@ -153,8 +153,7 @@ def gpu_nr_rks(ctx, ni, mol, grids, xc_code, dms,
 
     for i0, i1, shells in blocks:
         idx = device.ao_indices(ao_loc, shells)
-        coords = xp.asarray(coords64[i0:i1], dtype=xp.float64)   # FP64: see AoEvaluator.eval
-        ao = ctx.evaluator.eval(coords, shells, deriv=1)         # (4,P,M) FP32
+        ao = ctx.ao(grids, coords64, i0, i1, shells)             # (4,P,M) FP32; FP64 coords, see AoEvaluator.eval
         dm_act = xp.asarray(device.gather_dm(dm, idx), dtype=ctx.dtype)
 
         # density_gemm (FP32 SGEMM; ctx.gemm_dtype lifts to FP64 if the
